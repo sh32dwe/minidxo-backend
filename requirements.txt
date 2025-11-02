@@ -1,0 +1,6 @@
+flask
+anthropic
+sentence-transformers
+faiss-cpu
+numpy
+requests
