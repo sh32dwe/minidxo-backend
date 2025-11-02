@@ -1,15 +1,25 @@
 # ==============================================================
-# MiniDxO – Dynamic Diagnostic Assistant (Explainable + Adaptive)
+# MiniDxO – Dynamic Diagnostic Assistant (Claude-Powered + Explainable)
 # ==============================================================
 
-import os, json, requests
-from typing import List, Dict, Any
+import os
+import json
+import requests
+from anthropic import Anthropic, HUMAN_PROMPT, AI_PROMPT
 
 # --------------------------------------------------------------
-# PubMed retrieval (unchanged, only tiny safety tweaks)
+# Claude client (lazy init)
 # --------------------------------------------------------------
+def get_claude_client():
+    api_key = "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"
+    if not api_key:
+        raise RuntimeError("Set ANTHROPIC_API_KEY in your environment to use Claude.")
+    return Anthropic(api_key=api_key)
 
-def pubmed_search(query, api_key=None, max_results=5):
+# --------------------------------------------------------------
+# PubMed retrieval
+# --------------------------------------------------------------
+def pubmed_search(query, api_key="282d63d4068e2d4d4866a0f9357c3101a008", max_results=5):
     if not query.strip():
         return []
     esearch = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
@@ -46,7 +56,6 @@ def pubmed_search(query, api_key=None, max_results=5):
 # --------------------------------------------------------------
 # Initialization
 # --------------------------------------------------------------
-
 def init_state():
     return {
         "demographics": {},
@@ -55,14 +64,13 @@ def init_state():
         "asked_questions": set(),
         "num_questions": 0,
         "api_key": os.environ.get("NCBI_API_KEY"),
-        "pending_test": None,          # NEW: remember which test we asked for
-        "thinking_lines": []           # NEW: collect step‑by‑step reasoning
+        "pending_test": None,
+        "thinking_lines": []
     }
 
 # --------------------------------------------------------------
-# Knowledge bases (unchanged)
+# Knowledge bases
 # --------------------------------------------------------------
-
 DEFAULT_PRIORS = {
     "Influenza (Flu)": 0.25,
     "Common Cold": 0.25,
@@ -85,9 +93,8 @@ SYMPTOM_KEYWORDS = {
 SYMPTOM_TO_DISEASE = {kw: disease for disease, kws in SYMPTOM_KEYWORDS.items() for kw in kws}
 
 # --------------------------------------------------------------
-# Evidence retriever (unchanged)
+# Evidence retriever
 # --------------------------------------------------------------
-
 def evidence_retriever(state, k=3):
     query = " ".join(state["user_entities"])
     snippets = pubmed_search(query, state["api_key"], max_results=k)
@@ -96,9 +103,8 @@ def evidence_retriever(state, k=3):
     return snippets
 
 # --------------------------------------------------------------
-# Belief expansion (adds/removes diseases) – unchanged
+# Belief expansion
 # --------------------------------------------------------------
-
 def expand_beliefs(state, new_text):
     tokens = [t.lower() for t in new_text.split()]
     current = {d["name"] for d in state["current_beliefs"]["diagnoses"]}
@@ -126,9 +132,8 @@ def expand_beliefs(state, new_text):
     return added, dropped
 
 # --------------------------------------------------------------
-# Bayesian update – now also records reasoning lines
+# Bayesian update
 # --------------------------------------------------------------
-
 def simple_bayesian_update(state, new_text, evidence):
     text = new_text.lower()
     beliefs = state["current_beliefs"]["diagnoses"]
@@ -141,13 +146,11 @@ def simple_bayesian_update(state, new_text, evidence):
         kws = SYMPTOM_KEYWORDS.get(diag["name"], [])
         matched = []
 
-        # symptom matches in user input
         for kw in kws:
             if kw in text:
                 mod *= 1.6
                 matched.append(kw)
 
-        # evidence from PubMed
         for ev in evidence:
             ev_text = ev["text"].lower()
             for kw in kws:
@@ -167,9 +170,8 @@ def simple_bayesian_update(state, new_text, evidence):
     return updated, reasoning
 
 # --------------------------------------------------------------
-# Dynamic question / test recommendation (unchanged)
+# Rule-based question fallback
 # --------------------------------------------------------------
-
 def generate_dynamic_question(diag_name):
     if "throat" in diag_name.lower():
         return "Do you have pain when swallowing or see white patches?"
@@ -184,6 +186,36 @@ def generate_dynamic_question(diag_name):
     else:
         return f"Have you noticed any worsening symptoms related to {diag_name}?"
 
+# --------------------------------------------------------------
+# Claude-powered question generation
+# --------------------------------------------------------------
+def llm_generate_question(diag_name: str, symptom_history: str) -> str:
+    client = get_claude_client()
+    prompt = f"""{HUMAN_PROMPT}You are a concise medical assistant.
+The patient has reported these symptoms so far: {symptom_history}.
+
+The current most likely diagnosis is **{diag_name}**.
+
+Ask **exactly one** short, clear yes/no or short-answer question to help confirm or rule out this diagnosis.
+Do NOT explain. Just ask the question.{AI_PROMPT}"""
+
+    try:
+        resp = client.completions.create(
+            model="claude-sonnet-4-20250514",
+            max_tokens=40,
+            temperature=0.3,
+            prompt=prompt
+        )
+        q = resp.completion.strip()
+        if q and q[-1] not in "?.":
+            q += "?"
+        return q
+    except Exception as e:
+        return generate_dynamic_question(diag_name)
+
+# --------------------------------------------------------------
+# Test recommendation
+# --------------------------------------------------------------
 def recommend_test(diag_name):
     if "covid" in diag_name.lower():
         return "Consider taking a COVID-19 antigen or PCR test."
@@ -198,134 +230,105 @@ def recommend_test(diag_name):
     return "Further physical examination may be recommended."
 
 # --------------------------------------------------------------
-# Decision engine – now returns top‑5 & handles test results
+# Decision engine (with top-5, test, and Claude questions)
 # --------------------------------------------------------------
-
-TOP_K = 5   # <-- NEW: how many diseases to show
+TOP_K = 5
 
 def natural_debate(state):
     beliefs = state["current_beliefs"]["diagnoses"]
     if not beliefs:
-        return {"action": "ask", "question": "Please describe your symptoms.", "rationale": "No priors yet."}
+        return {"action": "ask", "question": "Please describe your symptoms in more detail.", "rationale": "No priors yet.", "top5": []}
 
-    # sort for top‑k
     sorted_beliefs = sorted(beliefs, key=lambda d: d["prob"], reverse=True)
     top = sorted_beliefs[0]
     conf = top["prob"]
 
-    # HIGH confidence → final diagnosis
     if conf >= 0.80:
         return {"action": "diagnose", "diag": top, "top5": sorted_beliefs[:TOP_K]}
 
-    # MEDIUM confidence → suggest a test
     if 0.60 <= conf < 0.80:
         test_msg = recommend_test(top["name"])
-        return {"action": "suggest_test", "diag": top, "test": test_msg,
-                "top5": sorted_beliefs[:TOP_K]}
+        return {"action": "suggest_test", "diag": top, "test": test_msg, "top5": sorted_beliefs[:TOP_K]}
 
-    # LOW confidence → ask a clarifying question
-    question = generate_dynamic_question(top["name"])
-    return {"action": "ask", "question": question,
-            "rationale": f"Helps confirm {top['name']}.",
-            "top5": sorted_beliefs[:TOP_K]}
+    symptom_str = " ".join(state["user_entities"])
+
+    for cand in sorted_beliefs:
+        q = llm_generate_question(cand["name"], symptom_str)
+        if q not in state["asked_questions"]:
+            state["asked_questions"].add(q)
+            state["num_questions"] += 1
+            return {"action": "ask", "question": q, "rationale": f"Helps confirm {cand['name']}.", "top5": sorted_beliefs[:TOP_K]}
+
+    fallback = "Are there any other symptoms you haven’t mentioned yet?"
+    state["asked_questions"].add(fallback)
+    state["num_questions"] += 1
+    return {"action": "ask", "question": fallback, "rationale": "Gathering any remaining information.", "top5": sorted_beliefs[:TOP_K]}
 
 # --------------------------------------------------------------
-# Helper: incorporate test result into belief update
+# Test result processing
 # --------------------------------------------------------------
-
 def incorporate_test_result(state, test_desc: str, result_text: str):
-    """Very simple rule‑based boost / penalty based on test description."""
     result_lower = result_text.lower()
-    boost_diseases = []
-    penalise_diseases = []
+    boost, penalise = [], []
 
-    # COVID
     if "covid" in test_desc.lower():
-        if any(pos in result_lower for pos in ["positive", "detected", "reactive"]):
-            boost_diseases.append("COVID-19")
+        if any(p in result_lower for p in ["positive", "detected", "reactive"]):
+            boost.append("COVID-19")
         else:
-            penalise_diseases.append("COVID-19")
-
-    # Strep
+            penalise.append("COVID-19")
     if "strep" in test_desc.lower() or "throat swab" in test_desc.lower():
-        if any(pos in result_lower for pos in ["positive", "streptococcus"]):
-            boost_diseases.append("Strep Throat")
+        if any(p in result_lower for p in ["positive", "streptococcus"]):
+            boost.append("Strep Throat")
         else:
-            penalise_diseases.append("Strep Throat")
-
-    # Flu
+            penalise.append("Strep Throat")
     if "flu" in test_desc.lower() or "influenza" in test_desc.lower():
-        if any(pos in result_lower for pos in ["positive", "influenza a", "influenza b"]):
-            boost_diseases.append("Influenza (Flu)")
+        if any(p in result_lower for p in ["positive", "influenza a", "influenza b"]):
+            boost.append("Influenza (Flu)")
         else:
-            penalise_diseases.append("Influenza (Flu)")
+            penalise.append("Influenza (Flu)")
 
-    # Generic fallback
     for d in state["current_beliefs"]["diagnoses"]:
         name = d["name"]
-        if name in boost_diseases:
+        if name in boost:
             d["prob"] *= 3.0
-        elif name in penalise_diseases:
+        elif name in penalise:
             d["prob"] *= 0.1
 
-    # renormalise
     total = sum(d["prob"] for d in state["current_beliefs"]["diagnoses"]) or 1.0
     for d in state["current_beliefs"]["diagnoses"]:
         d["prob"] /= total
 
-    return boost_diseases, penalise_diseases
+    return boost, penalise
 
 # --------------------------------------------------------------
-# Orchestrator – now prints thinking + top‑5 + test handling
+# Orchestrator
 # --------------------------------------------------------------
-
 def run_orchestrator(state, user_input):
-    thinking = []                     # collect step‑by‑step reasoning
-    state["thinking_lines"] = []      # reset per turn
+    thinking = []
+    state["thinking_lines"] = []
 
-    # ------------------------------------------------------------------
-    # 1. Initialise priors if empty
-    # ------------------------------------------------------------------
     if not state["current_beliefs"]["diagnoses"]:
         state["current_beliefs"]["diagnoses"] = [{"name": k, "prob": v} for k, v in DEFAULT_PRIORS.items()]
         thinking.append("Initialised default priors.")
 
-    # ------------------------------------------------------------------
-    # 2. Tokenise user input
-    # ------------------------------------------------------------------
-    state["user_entities"].extend([w.lower() for w in user_input.split() if w])
+    new_tokens = [w.lower() for w in user_input.split() if w]
+    state["user_entities"].extend(new_tokens)
     thinking.append(f"User said: \"{user_input}\"")
 
-    # ------------------------------------------------------------------
-    # 3. Retrieve external evidence
-    # ------------------------------------------------------------------
     evidence = evidence_retriever(state)
     thinking.append(f"Retrieved {len(evidence)} evidence snippet(s).")
 
-    # ------------------------------------------------------------------
-    # 4. Expand / prune belief set
-    # ------------------------------------------------------------------
     added, dropped = expand_beliefs(state, user_input)
     if added:   thinking.append(f"Added: {', '.join(added)}")
     if dropped: thinking.append(f"Dropped: {', '.join(dropped)}")
 
-    # ------------------------------------------------------------------
-    # 5. Bayesian update (symptoms + evidence)
-    # ------------------------------------------------------------------
     updated, reasoning = simple_bayesian_update(state, user_input, evidence)
     thinking.extend(reasoning)
 
-    # ------------------------------------------------------------------
-    # 6. Decision engine
-    # ------------------------------------------------------------------
     decision = natural_debate(state)
     top5 = decision.get("top5", [])
 
-    # ------------------------------------------------------------------
-    # 7. Build output
-    # ------------------------------------------------------------------
-    lines = []
-    lines.append("**Thinking:**")
+    lines = ["**Thinking:**"]
     lines.extend([f" • {t}" for t in thinking])
 
     lines.append("\n**Evidence used:**")
@@ -336,9 +339,6 @@ def run_orchestrator(state, user_input):
     for d in top5:
         lines.append(f" - **{d['name']}**: {d['prob']*100:5.1f}%")
 
-    # ------------------------------------------------------------------
-    # 8. Action handling
-    # ------------------------------------------------------------------
     if decision["action"] == "diagnose":
         lines.append("\n**Final diagnosis (high confidence):**")
         lines.append(f"→ **{decision['diag']['name']}** ({decision['diag']['prob']*100:.1f}%)")
@@ -348,26 +348,23 @@ def run_orchestrator(state, user_input):
 
     if decision["action"] == "suggest_test":
         lines.append("\n**Suggested test:**")
-        lines.append(f"{decision['test']}")
+        lines.append(decision["test"])
         lines.append("Reasoning: Confidence moderate – a confirmatory test will resolve uncertainty.")
         state["pending_test"] = decision["test"]
         return {"message": "\n".join(lines), "done": False, "await_test": True}
 
-    # default: ask a question
     lines.append("\n**Next question:**")
     lines.append(decision["question"])
     lines.append(decision["rationale"])
     return {"message": "\n".join(lines), "done": False, "await_test": False}
 
 # --------------------------------------------------------------
-# Console loop – now also handles test‑result input
+# Console loop
 # --------------------------------------------------------------
-
 def run_console():
-    print("=== MiniDxO – Adaptive Diagnostic Assistant ===")
+    print("=== MiniDxO – Adaptive Diagnostic Assistant (Claude-Powered) ===")
     state = init_state()
 
-    # Demographics
     age = input("Doctor: What is your age?\nYou: ").strip()
     gender = input("Doctor: What is your gender? (M/F/Other)\nYou: ").strip()
     state["demographics"] = {"age": age, "gender": gender}
@@ -383,9 +380,6 @@ def run_console():
             print("Doctor: Take care and seek medical advice if needed.")
             break
 
-        # ------------------------------------------------------------------
-        # TEST RESULT PATH
-        # ------------------------------------------------------------------
         if awaiting_test_result:
             boost, penal = incorporate_test_result(state, state["pending_test"], user)
             print("\nDoctor: Test result processed.")
@@ -393,8 +387,7 @@ def run_console():
             if penal:   print(f"   Penalised: {', '.join(penal)}")
             awaiting_test_result = False
             state["pending_test"] = None
-            # run a fresh orchestration with the updated beliefs
-            res = run_orchestrator(state, "")   # empty string = no new symptoms
+            res = run_orchestrator(state, "")
             print("\nDoctor:", res["message"], "\n")
             if res.get("await_test"):
                 awaiting_test_result = True
@@ -402,9 +395,6 @@ def run_console():
                 break
             continue
 
-        # ------------------------------------------------------------------
-        # NORMAL SYMPTOM PATH
-        # ------------------------------------------------------------------
         res = run_orchestrator(state, user)
         print("\nDoctor:", res["message"], "\n")
 
