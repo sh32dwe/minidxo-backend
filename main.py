@@ -1,6 +1,3 @@
-# ==============================================================
-# MiniDxO – Dynamic Diagnostic Assistant (Claude-Powered + Explainable)
-# ==============================================================
 
 import os
 import json
@@ -8,7 +5,7 @@ import requests
 from anthropic import Anthropic, HUMAN_PROMPT, AI_PROMPT
 
 # --------------------------------------------------------------
-# Claude client (lazy init)
+# Claude client 
 # --------------------------------------------------------------
 def get_claude_client():
     api_key = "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"
